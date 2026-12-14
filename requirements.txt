@@ -1,0 +1,8 @@
+# ALL dependencies are installed INTO .venv only:
+#   .venv\Scripts\pip.exe install -r requirements.txt
+pyserial>=3.5
+numpy>=1.26
+opencv-python>=4.8
+av>=12          # PyAV / FFmpeg H.264 decoder (Windows wheels bundle FFmpeg)
+PySide6>=6.6    # GUI
+pyusb>=1.2      # optional raw WinUSB backend (needs WinUSB driver swap; not default)
