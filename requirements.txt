@@ -6,3 +6,4 @@ opencv-python>=4.8
 av>=12          # PyAV / FFmpeg H.264 decoder (Windows wheels bundle FFmpeg)
 PySide6>=6.6    # GUI
 pyusb>=1.2      # optional raw WinUSB backend (needs WinUSB driver swap; not default)
+ultralytics>=8.3  # YOLOv11 object detection

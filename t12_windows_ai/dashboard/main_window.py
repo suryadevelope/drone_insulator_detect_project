@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..ai.insulator_detector import InsulatorDetector
+from ..ai.insulator_detector import DetectionWorker, InsulatorDetector, draw_detections
 from ..config import Settings
 from ..usb.device_detector import find_t12_ports, find_winusb_t12, list_serial_ports
 from ..usb.serial_receiver import SerialReceiver
@@ -34,8 +34,10 @@ class MainWindow(QMainWindow):
         self.resize(1280, 800)
 
         self.pipeline = VideoPipeline(self.settings)
-        self.detector = InsulatorDetector()  # stub until weights exist; never fakes results
-        self.receiver: SerialReceiver | None = None
+        self.detector = InsulatorDetector()
+        self.detection_worker = DetectionWorker(self.detector)
+        self._detect_enabled = False
+        self.receiver: SerialReceiver | UsbReceiver | None = None
         self.replay: ReplaySource | None = None
         self._connected = False
 
@@ -55,7 +57,11 @@ class MainWindow(QMainWindow):
         self.btn_snapshot = QPushButton("Snapshot")
         self.btn_snapshot.setEnabled(False)
         self.btn_snapshot.clicked.connect(self.take_snapshot)
-        for w in (self.btn_connect, self.btn_replay, self.btn_record, self.btn_snapshot):
+        self.btn_detect = QPushButton("AI Detect: OFF")
+        self.btn_detect.setCheckable(True)
+        self.btn_detect.setEnabled(False)
+        self.btn_detect.clicked.connect(self.toggle_detection)
+        for w in (self.btn_connect, self.btn_replay, self.btn_record, self.btn_snapshot, self.btn_detect):
             toolbar.addWidget(w)
         toolbar.addStretch(1)
         layout.addLayout(toolbar)
@@ -91,8 +97,19 @@ class MainWindow(QMainWindow):
 
         self.pipeline.on_error = lambda msg: self.log(f"Pipeline error: {msg}")
         self.log("Ready. Connect the T12 via USB1 (data cable) and power it on, then press Connect T12.")
-        if not self.detector.load():
-            self.log("AI: no custom model at models/insulator_best.pt — detection disabled (expected for video milestone).")
+        try:
+            if self.detector.load():
+                self._detect_enabled = True
+                self.detection_worker.start()
+                self.btn_detect.setEnabled(True)
+                self.btn_detect.setChecked(True)
+                self.btn_detect.setText("AI Detect: ON")
+                self.lbl_model.setText(f"AI: {self.detector.active_model_name}")
+                self.log(f"AI loaded: {self.detector.active_model_name} (YOLOv11).")
+            else:
+                self.log("AI: no model weights found — detection disabled.")
+        except Exception as exc:
+            self.log(f"AI load failed ({exc}) — detection disabled.")
 
     # ------------------------------------------------------------------ util
     def log(self, text: str) -> None:
@@ -200,11 +217,20 @@ class MainWindow(QMainWindow):
         path = self.pipeline.snapshot(PROJECT_ROOT / "recordings")
         self.log(f"Snapshot saved: {path}" if path else "Snapshot failed: no frame yet.")
 
+    def toggle_detection(self) -> None:
+        self._detect_enabled = self.btn_detect.isChecked()
+        self.btn_detect.setText("AI Detect: ON" if self._detect_enabled else "AI Detect: OFF")
+        self.log(f"YOLOv11 detection {'enabled' if self._detect_enabled else 'paused'}.")
+
     # ------------------------------------------------------------------ UI refresh
     def _refresh_ui(self) -> None:
         if self.pipeline.running:
             frame, ts = self.pipeline.take_latest_frame()
             if frame is not None:
+                if self._detect_enabled and self.detector.loaded:
+                    self.detection_worker.submit(frame)
+                    dets, _ = self.detection_worker.latest()
+                    frame = draw_detections(frame, dets)
                 self.video.show_frame(frame, ts)
 
     def _refresh_status(self) -> None:
@@ -216,6 +242,12 @@ class MainWindow(QMainWindow):
         self.lbl_packets.setText(f"Video packets: {s.video_packets} ({s.video_bytes/1024:.0f} KiB)")
         if s.frames_decoded:
             self.lbl_decoder.setText(f"Decoder: running, {s.frames_decoded} frames, {s.decode_errors} errors")
+        if self.detector.loaded:
+            if self._detect_enabled:
+                dets, ms = self.detection_worker.latest()
+                self.lbl_model.setText(f"AI: {self.detector.active_model_name} ({len(dets)} dets, {ms:.0f} ms)")
+            else:
+                self.lbl_model.setText(f"AI: {self.detector.active_model_name} (paused)")
         if self.receiver is not None:
             ps = self.receiver.parser_stats
             self.lbl_decoder.setToolTip(
@@ -225,6 +257,7 @@ class MainWindow(QMainWindow):
             )
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        self.detection_worker.stop()
         if self.replay is not None:
             self.replay.stop()
         if self.receiver is not None:
